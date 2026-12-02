@@ -1,14 +1,18 @@
 # kwadratpl-fetcher
 
-Public listings fetcher for **[Kwadrat PL](https://t.me/KwadratPLBot)** — a Telegram
-Mini App for finding rental housing in Poland (flats, rooms & flat-shares, short stays).
+Listings fetcher for **[Kwadrat PL](https://t.me/KwadratPLBot)**, a Telegram
+Mini App for finding rental housing in Poland (flats, rooms & flat-shares).
 
-Every ~5 minutes a GitHub Actions cron runs `fetch_olx.py`, which collects fresh
-rental listings from the public OLX.pl API (6 cities × 3 categories), normalises
-them and POSTs the result to the Kwadrat PL backend (`/api/listings`,
-authenticated with a secret header). The backend diffs the data and delivers
-instant Telegram notifications to subscribed users.
+A GitHub Actions cron (three times an hour) runs `fetch_olx.py` for the part of
+the sources assigned to this runner (`FETCH_SOURCES`). It reads the current feed
+from the Kwadrat PL backend, keeps the rows of the other sources, adds its own
+fresh public rental listings, removes cross-site duplicates and POSTs the result
+back (`/api/listings`, authenticated with a secret header). The remaining
+sources are collected by the backend server itself.
 
-This repo is public so the workflow runs on GitHub's free unlimited minutes for
-public repositories. It contains no secrets — the ingest token lives in Actions
-secrets, the bot token never leaves the backend server.
+The fetcher takes only the first page of newest listings per city and type and
+never retries a refusal: on HTTP 403/429 the source stays silent until the next
+run.
+
+The repo contains no secrets: the ingest token lives in Actions secrets, the bot
+token never leaves the backend server.
