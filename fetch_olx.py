@@ -63,6 +63,10 @@ TAG_RE = re.compile(r"<[^>]+>")
 WS_RE = re.compile(r"\s+")
 
 
+REQ_TIMEOUT = 20      # сек на операцию сокета
+READ_CAP = 60         # сек на весь ответ: сервер может «капать» байтами бесконечно
+
+
 class Blocked(Exception):
     """Площадка отказала нам (403/429). Это решение сайта, а не сбой сети:
     не повторяем и не обходим — источник молчит до следующего прогона."""
@@ -76,7 +80,7 @@ class Blocked(Exception):
 def _urlopen(req, read, retries):
     for attempt in range(retries + 1):
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with urllib.request.urlopen(req, timeout=REQ_TIMEOUT) as r:
                 return read(r)
         except urllib.error.HTTPError as e:
             if e.code in (403, 429):
@@ -371,7 +375,17 @@ def fetch_html(url, retries=2):
 
 
 def _read_text(r):
-    raw = r.read()
+    # читаем кусками с потолком на весь ответ: timeout сокета действует на
+    # каждую операцию, и медленная отдача 4.5 МБ могла висеть десять минут
+    t0, parts = time.monotonic(), []
+    while True:
+        chunk = r.read(65536)
+        if not chunk:
+            break
+        parts.append(chunk)
+        if time.monotonic() - t0 > READ_CAP:
+            raise TimeoutError("response slower than %ds" % READ_CAP)
+    raw = b"".join(parts)
     if (r.headers.get("Content-Encoding") or "").lower() == "gzip":
         raw = gzip.decompress(raw)
     return raw.decode("utf-8", "ignore")
@@ -877,6 +891,19 @@ def main():
     # не добиваем остальными городами (OLX с ~09.2026 режет всех, 24 запроса
     # x3 ретрая каждые 5 минут — это уже долбёжка). Обход не делаем.
     blocked = set()
+    # общий потолок прогона (FETCH_DEADLINE_S, 0 = нет): по истечении источники
+    # останавливаются, собранное уходит — systemd не убивает прогон целиком
+    budget = float(os.environ.get("FETCH_DEADLINE_S", "0") or 0)
+    deadline = time.monotonic() + budget if budget > 0 else None
+
+    def over(src):
+        if src in blocked:
+            return True
+        if deadline is not None and time.monotonic() > deadline:
+            blocked.add(src)
+            print("STOP %s: run deadline %ds reached -> rest skipped" % (src, budget))
+            return True
+        return False
 
     def stop(src, city_slug, rent_type, e):
         blocked.add(src)
@@ -887,7 +914,7 @@ def main():
     # ── OLX ──
     for city_slug in (cities if "olx" in srcs else []):
         for rent_type in CATEGORIES.values():
-            if "olx" in blocked:
+            if over("olx"):
                 break
             try:
                 data = {"data": fetch_olx_html(city_slug, rent_type)}
@@ -914,7 +941,7 @@ def main():
     # ── Otodom (квартиры и комнаты) ──
     for city_slug in (cities if "otodom" in srcs else []):
         for rent_type in OTODOM_CAT:
-            if "otodom" in blocked:
+            if over("otodom"):
                 break
             try:
                 items = fetch_otodom(city_slug, rent_type)
@@ -941,7 +968,7 @@ def main():
     # ── Morizon (квартиры и комнаты) ──
     for city_slug in (cities if "morizon" in srcs else []):
         for rent_type in MORIZON_CAT:
-            if "morizon" in blocked:
+            if over("morizon"):
                 break
             try:
                 offers = fetch_morizon(city_slug, rent_type)
