@@ -16,3 +16,12 @@ run.
 
 The repo contains no secrets: the ingest token lives in Actions secrets, the bot
 token never leaves the backend server.
+
+## Versions and license
+
+The fetcher is kept byte-identical with `tools/fetch-olx.py` in the main
+repository ([ipostatos/KwadratPL](https://github.com/ipostatos/KwadratPL)); both
+repositories carry the same release tags (first: `v1.0.0-beta`). The change log
+lives there: [CHANGELOG.md](https://github.com/ipostatos/KwadratPL/blob/main/CHANGELOG.md).
+
+[MIT](LICENSE)
