@@ -26,6 +26,7 @@ import re
 import sys
 import time
 import unicodedata
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
@@ -60,16 +61,35 @@ TAG_RE = re.compile(r"<[^>]+>")
 WS_RE = re.compile(r"\s+")
 
 
-def fetch(url, retries=2):
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+class Blocked(Exception):
+    """Площадка отказала нам (403/429). Это решение сайта, а не сбой сети:
+    не повторяем и не обходим — источник молчит до следующего прогона."""
+
+    def __init__(self, code, retry_after=None):
+        self.code, self.retry_after = code, retry_after
+        super().__init__("HTTP %d%s" % (
+            code, " retry-after=%s" % retry_after if retry_after else ""))
+
+
+def _urlopen(req, read, retries):
     for attempt in range(retries + 1):
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
-                return json.load(r)
+                return read(r)
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 429):
+                raise Blocked(e.code, e.headers.get("Retry-After")) from None
+            if attempt == retries:
+                raise
         except Exception:
             if attempt == retries:
                 raise
-            time.sleep(2 * (attempt + 1))
+        time.sleep(2 * (attempt + 1))
+
+
+def fetch(url, retries=2):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+    return _urlopen(req, json.load, retries)
 
 
 def _last_sunday(year, month):
@@ -262,14 +282,7 @@ NEXT_RE = re.compile(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
 def fetch_html(url, retries=2):
     req = urllib.request.Request(url, headers={
         "User-Agent": UA, "Accept": "text/html", "Accept-Language": "pl,en"})
-    for attempt in range(retries + 1):
-        try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                return r.read().decode("utf-8", "ignore")
-        except Exception:
-            if attempt == retries:
-                raise
-            time.sleep(2 * (attempt + 1))
+    return _urlopen(req, lambda r: r.read().decode("utf-8", "ignore"), retries)
 
 
 def otodom_district(item):
@@ -694,14 +707,30 @@ def main():
     listings, seen = [], set()
     stats = new_source_stats()
     cities = selected_cities()
+    # Площадка ответила 403/429 → источник молчит до следующего прогона:
+    # не добиваем остальными городами (OLX с ~09.2026 режет всех, 24 запроса
+    # x3 ретрая каждые 5 минут — это уже долбёжка). Обход не делаем.
+    blocked = set()
+
+    def stop(src, city_slug, rent_type, e):
+        blocked.add(src)
+        stats[src]["errors"] += 1
+        print("STOP %s: %s on %s/%s -> source paused until next run" % (
+            src, e, city_slug, rent_type))
+
     # ── OLX ──
     for city_slug in cities:
         city_id = CITIES[city_slug]
         for cat_id, rent_type in CATEGORIES.items():
+            if "olx" in blocked:
+                break
             url = "%s?category_id=%d&city_id=%d&limit=%d&sort_by=created_at:desc" % (
                 API, cat_id, city_id, LIMIT[rent_type])
             try:
                 data = fetch(url)
+            except Blocked as e:
+                stop("olx", city_slug, rent_type, e)
+                break
             except Exception as e:
                 print("WARN olx %s/%s: %s" % (city_slug, rent_type, e))
                 stats["olx"]["errors"] += 1
@@ -722,8 +751,13 @@ def main():
     # ── Otodom (квартиры и комнаты) ──
     for city_slug in cities:
         for rent_type in OTODOM_CAT:
+            if "otodom" in blocked:
+                break
             try:
                 items = fetch_otodom(city_slug, rent_type)
+            except Blocked as e:
+                stop("otodom", city_slug, rent_type, e)
+                break
             except Exception as e:
                 print("WARN otodom %s/%s: %s" % (city_slug, rent_type, e))
                 stats["otodom"]["errors"] += 1
@@ -744,8 +778,13 @@ def main():
     # ── Morizon (квартиры и комнаты) ──
     for city_slug in cities:
         for rent_type in MORIZON_CAT:
+            if "morizon" in blocked:
+                break
             try:
                 offers = fetch_morizon(city_slug, rent_type)
+            except Blocked as e:
+                stop("morizon", city_slug, rent_type, e)
+                break
             except Exception as e:
                 print("WARN morizon %s/%s: %s" % (city_slug, rent_type, e))
                 stats["morizon"]["errors"] += 1
