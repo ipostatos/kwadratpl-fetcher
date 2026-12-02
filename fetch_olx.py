@@ -13,6 +13,7 @@
 #   rooms|null, area|null, price, oldPrice|null, floor|null, pets|null,
 #   parking|null, balcony|null, photo|null, url, title, descr,
 #   source "OLX"|"Otodom", agency (true=агентство), ts (epoch ms)
+#   extUrl|null — только OLX: ссылка на оригинал на Otodom (точная склейка дублей)
 #   ownerId|ownerName|ownerSince — только OLX (landlord trust pack, см. webapp/js/price.js
 #   landlordBadge); Otodom/Morizon на выдаче поиска личность продавца не отдают
 #   tsApprox: true — у объявления нет реальной даты публикации, ts = время
@@ -155,8 +156,12 @@ def parse_floor(offer):
     v = param(offer, "floor_select")
     if not v:
         return None
-    m = re.search(r"floor_(\d+)", str(v.get("key", "")))
-    return int(m.group(1)) if m else None
+    # floor_11 у OLX = «выше 10-го», floor_17 = чердак (poddasze), floor_-1 =
+    # подвал: точного номера в них нет, честнее «неизвестно», чем 11 или 17
+    m = re.fullmatch(r"floor_(\d+)", str(v.get("key", "")))
+    if not m or int(m.group(1)) > 10:
+        return None
+    return int(m.group(1))
 
 
 def parse_parking(offer):
@@ -244,6 +249,9 @@ def normalize(offer, city_slug, rent_type):
         "lon": round(geo["lon"], 5) if has_geo else None,
         "geoPrec": ("point" if geo.get("show_detailed") else "approx") if has_geo else None,
         "url": offer.get("url"),
+        # ссылка на оригинал, если OLX показывает копию объявления с Otodom:
+        # по ней dedup склеивает пару точно, без угадывания по цене и площади
+        "extUrl": offer.get("external_url") or None,
         "title": title,
         "descr": descr,
         "city": city_slug,
@@ -300,7 +308,10 @@ def olx_ad_to_offer(ad):
         return None
     price = ad.get("price") or {}
     reg = price.get("regularPrice") or {}
-    params = [{"key": "price", "value": {"value": reg.get("value"), "previous_value": None}}]
+    # «за darmo» и «zamiana»: число в цене условное, оно портит медиану рынка
+    # и антискам — такую цену не берём (normalize отбросит объявление)
+    value = None if price.get("free") or price.get("exchange") else reg.get("value")
+    params = [{"key": "price", "value": {"value": value, "previous_value": None}}]
     for p in ad.get("params") or []:
         if isinstance(p, dict) and p.get("key") and p.get("key") != "price":
             nv = p.get("normalizedValue")
@@ -320,6 +331,7 @@ def olx_ad_to_offer(ad):
         "location": {"district": {"name": loc.get("districtName")}},
         "map": ad.get("map") or {},
         "user": ad.get("user") or {},
+        "external_url": ad.get("externalUrl"),
     }
 
 
@@ -730,7 +742,56 @@ def _same_flat(a, b):
     return True
 
 
+def _offer_key(url):
+    """Ключ объявления Otodom для точной склейки: последний сегмент пути
+    (slug-ID…) без query/якоря. None — не ссылка на объявление Otodom."""
+    if not url or "otodom.pl" not in url or "/oferta/" not in url:
+        return None
+    tail = url.split("?", 1)[0].split("#", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+    return tail.lower() or None
+
+
+def dedup_exact(listings):
+    """OLX-копия с externalUrl на объявление Otodom, которое тоже есть в ленте,
+    — одна квартира: оставляем лучшего представителя по _rep_score."""
+    by_key = {}
+    for l in listings:
+        if l.get("source") == "Otodom":
+            k = _offer_key(l.get("url"))
+            if k:
+                by_key.setdefault(k, l)
+    drop = set()
+    for l in listings:
+        if l.get("source") != "OLX":
+            continue
+        twin = by_key.get(_offer_key(l.get("extUrl")))
+        if twin is None or id(twin) in drop:
+            continue
+        loser = min((l, twin), key=_rep_score)
+        drop.add(id(loser))
+    return [l for l in listings if id(l) not in drop]
+
+
+PRIVATE_MAX = 2   # у «частника» больше 2 живых объявлений — уже не частник
+
+
+def mark_private(listings):
+    """OLX ставит «фирма» только по типу аккаунта (isBusiness). Риелтор с
+    обычного аккаунта выглядит частником — у такого продавца несколько разных
+    квартир сразу. agency=False («частник») оставляем, только если у ownerId
+    не больше PRIVATE_MAX объявлений; иначе None — тип продавца неизвестен."""
+    count = {}
+    for l in listings:
+        if l.get("ownerId"):
+            count[l["ownerId"]] = count.get(l["ownerId"], 0) + 1
+    for l in listings:
+        if l.get("agency") is False and count.get(l.get("ownerId"), 0) > PRIVATE_MAX:
+            l["agency"] = None
+    return listings
+
+
 def dedup(listings):
+    listings = dedup_exact(listings)
     # Корзина: (город, тип, цена) — точные (цена на порталах совпадает у того
     # же лота). Внутри корзины кластеры по площади ±AREA_TOL, слияние
     # отменяется, если расходятся комнаты или район (false merge дороже
@@ -1031,7 +1092,7 @@ def main():
         return d
     before = len(listings)
     raw = by_src(listings)
-    listings = dedup(listings)
+    listings = mark_private(dedup(listings))
     kept = by_src(listings)
     print("dedup: %d -> %d (-%d cross-portal duplicates)" % (
         before, len(listings), before - len(listings)))
