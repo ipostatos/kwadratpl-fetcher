@@ -496,17 +496,37 @@ def normalize_morizon(offer, city_slug, rent_type):
 def fetch_morizon(city_slug, rent_type):
     url = MORIZON % (MORIZON_CAT[rent_type], city_slug)
     html = fetch_html(url)
-    offers = []
+    offers, seen_urls = [], set()
     for m in re.finditer(r'<script type="application/ld\+json"[^>]*>(.*?)</script>', html, re.S):
         try:
             b = json.loads(m.group(1))
         except Exception:
             continue
-        if isinstance(b, dict) and b.get("@type") == "Product":
-            o = b.get("offers") or {}
-            offers = o.get("offers") if isinstance(o, dict) else []
+        # JSON-LD бывает тремя формами: один объект, массив объектов, {"@graph": [...]};
+        # "@type" — строка или список (["Product", "Thing"]). Morizon уже менял форму.
+        roots = b if isinstance(b, list) else [b]
+        nodes = []
+        for r in roots:
+            if isinstance(r, dict):
+                nodes.append(r)
+                if isinstance(r.get("@graph"), list):
+                    nodes.extend(r["@graph"])
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            t = node.get("@type")
+            if t != "Product" and not (isinstance(t, list) and "Product" in t):
+                continue
+            aggregate = node.get("offers")
+            items = aggregate.get("offers") if isinstance(aggregate, dict) else None
+            if isinstance(items, list):
+                for item in items:
+                    u = item.get("url") if isinstance(item, dict) else None
+                    if u and u not in seen_urls:   # один лот в двух Product-узлах
+                        seen_urls.add(u)
+                        offers.append(item)
+        if offers:
             break
-    offers = [o for o in offers or [] if isinstance(o, dict)]
     dates = morizon_dates(html)
     for o in offers:
         mid = MZN_ID_RE.search(o.get("url") or "")
