@@ -89,8 +89,9 @@ def _urlopen(req, read, retries):
         time.sleep(2 * (attempt + 1))
 
 
-def fetch(url, retries=2):
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+def fetch(url, retries=2, headers=None):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json",
+                                               **(headers or {})})
     return _urlopen(req, json.load, retries)
 
 
@@ -771,6 +772,69 @@ def selected_cities(env=None):
     return [c for c in want if c in CITIES]
 
 
+SOURCES = ("olx", "otodom", "morizon")
+SOURCE_NAME = {"olx": "OLX", "otodom": "Otodom", "morizon": "Morizon"}
+MERGE_TTL_H = 6   # объявления «чужого» источника держим, пока его фетчер жив
+
+
+def selected_sources(env=None):
+    """FETCH_SOURCES=olx,morizon -> только эти источники; пусто -> все.
+    Фетчер разделён: OLX+Morizon идут с VPS, Otodom (режет VPS) — с GitHub."""
+    raw = (os.environ.get("FETCH_SOURCES", "") if env is None else env).strip()
+    if not raw:
+        return list(SOURCES)
+    want = [x.strip().lower() for x in raw.split(",") if x.strip()]
+    unknown = [x for x in want if x not in SOURCES]
+    if unknown:
+        print("WARN FETCH_SOURCES: unknown %s (known: %s)" % (",".join(unknown), ",".join(SOURCES)))
+    return [x for x in SOURCES if x in want]
+
+
+def load_merge_base(ref):
+    """Текущая лента (путь или http(s)-URL). Ошибка = исключение: без базы
+    отправлять нельзя — частичный фетчер стёр бы чужие источники."""
+    if ref.startswith(("http://", "https://")):
+        token = os.environ.get("MERGE_TOKEN", "")   # /api/listings/export по ingest-токену
+        return fetch(ref, headers={"X-Ingest-Token": token} if token else None)
+    with open(ref, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def merge_foreign(base, own, stats, now=None):
+    """Строки источников, которые этот фетчер НЕ собирал, берём из базы, если
+    их фетчер отчитывался не позже MERGE_TTL_H назад. Возвращает
+    (строки, fetched_at). fetched_at[src] = когда источник последний раз дал строки."""
+    now = datetime.now(timezone.utc) if now is None else now
+    fetched = dict(base.get("fetched_at") or {})
+    for src in SOURCES:   # старый файл без fetched_at: считаем свежим на момент генерации
+        fetched.setdefault(src, base.get("generated_at"))
+    keep, carried = [], {}
+    for src in SOURCES:
+        if src in own:
+            continue
+        try:
+            at = datetime.fromisoformat(str(fetched.get(src)).replace("Z", "+00:00"))
+            fresh = (now - at).total_seconds() < MERGE_TTL_H * 3600
+        except (TypeError, ValueError):
+            fresh = False
+        if not fresh:
+            print("WARN merge: %s stale (fetched_at=%s) -> dropped" % (src, fetched.get(src)))
+            fetched.pop(src, None)
+            continue
+        rows = [l for l in base.get("listings") or []
+                if isinstance(l, dict) and l.get("source") == SOURCE_NAME[src]]
+        keep.extend(rows)
+        carried[src] = rows
+        if isinstance((base.get("sources") or {}).get(src), dict):
+            stats[src] = dict(base["sources"][src])   # здоровье чужого источника как было
+    stamp = now.isoformat(timespec="seconds")
+    for src in own:
+        if stats[src]["ok"] > 0:
+            fetched[src] = stamp
+    print("merge: kept %s from base" % {k: len(v) for k, v in carried.items()})
+    return keep, {k: v for k, v in fetched.items() if v}
+
+
 def new_source_stats():
     return {"olx": {"ok": 0, "errors": 0},
             "otodom": {"ok": 0, "errors": 0},
@@ -798,6 +862,17 @@ def main():
     listings, seen = [], set()
     stats = new_source_stats()
     cities = selected_cities()
+    srcs = selected_sources()
+    merge_ref = os.environ.get("MERGE_FROM", "").strip()
+    base = None
+    if merge_ref:
+        try:
+            base = load_merge_base(merge_ref)
+        except Exception as e:
+            print("FATAL: MERGE_FROM %s unreadable (%s), not posting" % (merge_ref, e))
+            sys.exit(1)
+    elif len(srcs) < len(SOURCES):
+        print("WARN: partial FETCH_SOURCES without MERGE_FROM — other sources will be absent")
     # Площадка ответила 403/429 → источник молчит до следующего прогона:
     # не добиваем остальными городами (OLX с ~09.2026 режет всех, 24 запроса
     # x3 ретрая каждые 5 минут — это уже долбёжка). Обход не делаем.
@@ -810,7 +885,7 @@ def main():
             src, e, city_slug, rent_type))
 
     # ── OLX ──
-    for city_slug in cities:
+    for city_slug in (cities if "olx" in srcs else []):
         for rent_type in CATEGORIES.values():
             if "olx" in blocked:
                 break
@@ -837,7 +912,7 @@ def main():
             time.sleep(float(os.environ.get("OLX_PAUSE", "2")))   # страница большая — не частим
 
     # ── Otodom (квартиры и комнаты) ──
-    for city_slug in cities:
+    for city_slug in (cities if "otodom" in srcs else []):
         for rent_type in OTODOM_CAT:
             if "otodom" in blocked:
                 break
@@ -864,7 +939,7 @@ def main():
             time.sleep(float(os.environ.get("OTODOM_PAUSE", "0.5")))
 
     # ── Morizon (квартиры и комнаты) ──
-    for city_slug in cities:
+    for city_slug in (cities if "morizon" in srcs else []):
         for rent_type in MORIZON_CAT:
             if "morizon" in blocked:
                 break
@@ -888,6 +963,14 @@ def main():
             print("morizon %s %s: %d" % (city_slug, rent_type, got))
             time.sleep(float(os.environ.get("MORIZON_PAUSE", "0.5")))
 
+    own_count = len(listings)
+    fetched_at = {}
+    if base is not None:
+        foreign, fetched_at = merge_foreign(base, srcs, stats)
+        ids = {l["id"] for l in listings}
+        listings.extend(l for l in foreign if l.get("id") not in ids)
+    if not own_count:   # свои источники все пустые — чужое не переотправляем
+        listings = []
     if not listings:
         for line in source_summary_lines(stats):
             print(line)
@@ -916,6 +999,8 @@ def main():
         "listings": listings,
         "sources": stats,
     }
+    if fetched_at:
+        payload["fetched_at"] = fetched_at
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     tmp = out_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
