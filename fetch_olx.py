@@ -911,15 +911,17 @@ def main():
     timeouts = {}
 
     def soft_fail(src, city_slug, rent_type, e):
-        """Ошибка запроса. Два таймаута подряд — сайт тормозит: источник
-        молчит до следующего прогона, не ждём по минуте на каждый город."""
+        """Ошибка запроса. Два таймаута или 5xx подряд — сайт тормозит или
+        лежит: источник молчит до следующего прогона, не долбим его по всем
+        городам (02.12 Morizon: 503 на 16 страниц x 3 попытки)."""
         print("WARN %s %s/%s: %s" % (src, city_slug, rent_type, e))
         stats[src]["errors"] += 1
-        slow = isinstance(e, (TimeoutError, socket.timeout)) or "timed out" in str(e)
+        slow = (isinstance(e, (TimeoutError, socket.timeout)) or "timed out" in str(e)
+                or (isinstance(e, urllib.error.HTTPError) and e.code >= 500))
         timeouts[src] = timeouts.get(src, 0) + 1 if slow else 0
         if timeouts[src] >= 2:
             blocked.add(src)
-            print("STOP %s: %d timeouts in a row -> source paused until next run" % (
+            print("STOP %s: %d timeouts/5xx in a row -> source paused until next run" % (
                 src, timeouts[src]))
 
     def stop(src, city_slug, rent_type, e):
