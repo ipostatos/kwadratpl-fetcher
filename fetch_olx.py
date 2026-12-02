@@ -25,6 +25,7 @@ import gzip
 import json
 import os
 import re
+import socket
 import sys
 import time
 import unicodedata
@@ -816,7 +817,9 @@ def load_merge_base(ref):
 
 def merge_foreign(base, own, stats, now=None):
     """Строки источников, которые этот фетчер НЕ собирал, берём из базы, если
-    их фетчер отчитывался не позже MERGE_TTL_H назад. Возвращает
+    их фетчер отчитывался не позже MERGE_TTL_H назад. Свой источник, не давший
+    в этом прогоне ни строки (сайт тормозит/лёг), тоже держим из базы до того же
+    срока — иначе один медленный прогон выкидывал сотни объявлений. Возвращает
     (строки, fetched_at). fetched_at[src] = когда источник последний раз дал строки."""
     now = datetime.now(timezone.utc) if now is None else now
     fetched = dict(base.get("fetched_at") or {})
@@ -824,7 +827,7 @@ def merge_foreign(base, own, stats, now=None):
         fetched.setdefault(src, base.get("generated_at"))
     keep, carried = [], {}
     for src in SOURCES:
-        if src in own:
+        if src in own and stats[src]["ok"] > 0:
             continue
         try:
             at = datetime.fromisoformat(str(fetched.get(src)).replace("Z", "+00:00"))
@@ -839,7 +842,7 @@ def merge_foreign(base, own, stats, now=None):
                 if isinstance(l, dict) and l.get("source") == SOURCE_NAME[src]]
         keep.extend(rows)
         carried[src] = rows
-        if isinstance((base.get("sources") or {}).get(src), dict):
+        if src not in own and isinstance((base.get("sources") or {}).get(src), dict):
             stats[src] = dict(base["sources"][src])   # здоровье чужого источника как было
     stamp = now.isoformat(timespec="seconds")
     for src in own:
@@ -905,6 +908,20 @@ def main():
             return True
         return False
 
+    timeouts = {}
+
+    def soft_fail(src, city_slug, rent_type, e):
+        """Ошибка запроса. Два таймаута подряд — сайт тормозит: источник
+        молчит до следующего прогона, не ждём по минуте на каждый город."""
+        print("WARN %s %s/%s: %s" % (src, city_slug, rent_type, e))
+        stats[src]["errors"] += 1
+        slow = isinstance(e, (TimeoutError, socket.timeout)) or "timed out" in str(e)
+        timeouts[src] = timeouts.get(src, 0) + 1 if slow else 0
+        if timeouts[src] >= 2:
+            blocked.add(src)
+            print("STOP %s: %d timeouts in a row -> source paused until next run" % (
+                src, timeouts[src]))
+
     def stop(src, city_slug, rent_type, e):
         blocked.add(src)
         stats[src]["errors"] += 1
@@ -922,9 +939,9 @@ def main():
                 stop("olx", city_slug, rent_type, e)
                 break
             except Exception as e:
-                print("WARN olx %s/%s: %s" % (city_slug, rent_type, e))
-                stats["olx"]["errors"] += 1
+                soft_fail("olx", city_slug, rent_type, e)
                 continue
+            timeouts["olx"] = 0
             got = 0
             for offer in data.get("data") or []:
                 if not offer.get("id") or offer["id"] in seen:
@@ -949,9 +966,9 @@ def main():
                 stop("otodom", city_slug, rent_type, e)
                 break
             except Exception as e:
-                print("WARN otodom %s/%s: %s" % (city_slug, rent_type, e))
-                stats["otodom"]["errors"] += 1
+                soft_fail("otodom", city_slug, rent_type, e)
                 continue
+            timeouts["otodom"] = 0
             got = 0
             for item in otodom_ordered(items):
                 row = normalize_otodom(item, city_slug, rent_type)
@@ -976,9 +993,9 @@ def main():
                 stop("morizon", city_slug, rent_type, e)
                 break
             except Exception as e:
-                print("WARN morizon %s/%s: %s" % (city_slug, rent_type, e))
-                stats["morizon"]["errors"] += 1
+                soft_fail("morizon", city_slug, rent_type, e)
                 continue
+            timeouts["morizon"] = 0
             got = 0
             for offer in offers:
                 row = normalize_morizon(offer, city_slug, rent_type)
