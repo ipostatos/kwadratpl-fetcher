@@ -1,7 +1,8 @@
 name: fetch-listings
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    # реже, чем раньше: на GitHub остался только Otodom (OLX+Morizon идут с VPS)
+    - cron: "7,27,47 * * * *"
   workflow_dispatch:
 
 concurrency:
@@ -15,9 +16,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fetch listings from OLX
+      # ТОЛЬКО Otodom: он режет IP VPS. OLX и Morizon собирает VPS (systemd
+      # kwadratpl-fetch.timer) — скрейпинг OLX с GitHub Actions не делаем.
+      # Текущая лента берётся с бэкенда, чужие источники сохраняются.
+      - name: Fetch Otodom and merge into current feed
         env:
-          OLX_PAUSE: "0.3"
+          FETCH_SOURCES: otodom
+          MERGE_FROM: https://kwadratpl-46-224-220-94.sslip.io/api/listings/export
+          MERGE_TOKEN: ${{ secrets.INGEST_TOKEN }}
         run: python3 fetch_olx.py /tmp/listings.json
 
       - name: Push to backend
