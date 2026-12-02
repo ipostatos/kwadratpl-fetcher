@@ -876,41 +876,91 @@ def load_merge_base(ref):
         return json.load(f)
 
 
-def merge_foreign(base, own, stats, now=None):
+def part_key(src, city, rent_type):
+    return "%s/%s/%s" % (src, city, rent_type)
+
+
+def merge_foreign(base, own, stats, now=None, done=None, expected=None):
     """Строки источников, которые этот фетчер НЕ собирал, берём из базы, если
     их фетчер отчитывался не позже MERGE_TTL_H назад. Свой источник, не давший
     в этом прогоне ни строки (сайт тормозит/лёг), тоже держим из базы до того же
-    срока — иначе один медленный прогон выкидывал сотни объявлений. Возвращает
-    (строки, fetched_at). fetched_at[src] = когда источник последний раз дал строки."""
+    срока — иначе один медленный прогон выкидывал сотни объявлений.
+
+    Удержание по частям: done = собранные в этом прогоне части «источник/город/
+    тип», expected = все части, которые прогон должен был собрать. Свой источник
+    с ok>0, но не дошедший до части (потолок времени, 5xx, бан посреди прогона),
+    держит её строки из базы, пока сама часть свежее MERGE_TTL_H (02.12: Morizon
+    по дедлайну 360 с потерял недособранные города, 309 -> 156).
+
+    Возвращает (строки, fetched_at, fetched_parts). fetched_at[src] = когда
+    источник последний раз дал строки; fetched_parts[часть] = когда часть
+    последний раз собрана."""
     now = datetime.now(timezone.utc) if now is None else now
     fetched = dict(base.get("fetched_at") or {})
     for src in SOURCES:   # старый файл без fetched_at: считаем свежим на момент генерации
         fetched.setdefault(src, base.get("generated_at"))
-    keep, carried = [], {}
-    for src in SOURCES:
-        if src in own and stats[src]["ok"] > 0:
-            continue
+    parts = {k: v for k, v in (base.get("fetched_parts") or {}).items()
+             if isinstance(k, str) and v}
+    done = set(done or ())
+    expected = set(expected or ())
+    base_rows = [l for l in base.get("listings") or [] if isinstance(l, dict)]
+
+    def is_fresh(stamp):
         try:
-            at = datetime.fromisoformat(str(fetched.get(src)).replace("Z", "+00:00"))
-            fresh = (now - at).total_seconds() < MERGE_TTL_H * 3600
+            at = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+            return (now - at).total_seconds() < MERGE_TTL_H * 3600
         except (TypeError, ValueError):
-            fresh = False
-        if not fresh:
+            return False
+
+    def src_parts(src):
+        return [k for k in parts if k.startswith(src + "/")]
+
+    keep, carried = [], {}
+    stamp = now.isoformat(timespec="seconds")
+    for src in SOURCES:
+        name = SOURCE_NAME[src]
+        if src in own and stats[src]["ok"] > 0:
+            # источник жив: собранные части — свежие, остальные ожидаемые
+            # держим из базы по их собственному штампу
+            mine = {k for k in expected if k.startswith(src + "/")}
+            for k in src_parts(src):
+                if k not in mine:
+                    parts.pop(k, None)   # город/тип больше не собираем
+            held = []
+            for k in sorted(mine):
+                if k in done:
+                    parts[k] = stamp
+                    continue
+                at = parts.get(k) or fetched.get(src)   # старая база без частей
+                if not is_fresh(at):
+                    parts.pop(k, None)
+                    print("WARN merge: %s stale (fetched_at=%s) -> dropped" % (k, at))
+                    continue
+                _, city, rent_type = k.split("/", 2)
+                rows = [l for l in base_rows if l.get("source") == name
+                        and l.get("city") == city and l.get("type") == rent_type]
+                held.extend(rows)
+                parts[k] = at
+            if held:
+                keep.extend(held)
+                carried[src] = held
+            continue
+        if not is_fresh(fetched.get(src)):
             print("WARN merge: %s stale (fetched_at=%s) -> dropped" % (src, fetched.get(src)))
             fetched.pop(src, None)
+            for k in src_parts(src):
+                parts.pop(k, None)
             continue
-        rows = [l for l in base.get("listings") or []
-                if isinstance(l, dict) and l.get("source") == SOURCE_NAME[src]]
+        rows = [l for l in base_rows if l.get("source") == name]
         keep.extend(rows)
         carried[src] = rows
         if src not in own and isinstance((base.get("sources") or {}).get(src), dict):
             stats[src] = dict(base["sources"][src])   # здоровье чужого источника как было
-    stamp = now.isoformat(timespec="seconds")
     for src in own:
         if stats[src]["ok"] > 0:
             fetched[src] = stamp
     print("merge: kept %s from base" % {k: len(v) for k, v in carried.items()})
-    return keep, {k: v for k, v in fetched.items() if v}
+    return keep, {k: v for k, v in fetched.items() if v}, parts
 
 
 def new_source_stats():
@@ -970,6 +1020,12 @@ def main():
         return False
 
     timeouts = {}
+    # части «источник/город/тип»: какие прогон должен собрать и какие собрал —
+    # недособранные merge_foreign держит из базы
+    cats = {"olx": list(CATEGORIES.values()), "otodom": list(OTODOM_CAT),
+            "morizon": list(MORIZON_CAT)}
+    expected = {part_key(s_, c, t) for s_ in srcs for c in cities for t in cats[s_]}
+    done = set()
 
     def soft_fail(src, city_slug, rent_type, e):
         """Ошибка запроса. Два таймаута или 5xx подряд — сайт тормозит или
@@ -1005,6 +1061,7 @@ def main():
                 soft_fail("olx", city_slug, rent_type, e)
                 continue
             timeouts["olx"] = 0
+            done.add(part_key("olx", city_slug, rent_type))
             got = 0
             for offer in data.get("data") or []:
                 if not offer.get("id") or offer["id"] in seen:
@@ -1032,6 +1089,7 @@ def main():
                 soft_fail("otodom", city_slug, rent_type, e)
                 continue
             timeouts["otodom"] = 0
+            done.add(part_key("otodom", city_slug, rent_type))
             got = 0
             for item in otodom_ordered(items):
                 row = normalize_otodom(item, city_slug, rent_type)
@@ -1059,6 +1117,7 @@ def main():
                 soft_fail("morizon", city_slug, rent_type, e)
                 continue
             timeouts["morizon"] = 0
+            done.add(part_key("morizon", city_slug, rent_type))
             got = 0
             for offer in offers:
                 row = normalize_morizon(offer, city_slug, rent_type)
@@ -1071,9 +1130,10 @@ def main():
             time.sleep(float(os.environ.get("MORIZON_PAUSE", "0.5")))
 
     own_count = len(listings)
-    fetched_at = {}
+    fetched_at, fetched_parts = {}, {}
     if base is not None:
-        foreign, fetched_at = merge_foreign(base, srcs, stats)
+        foreign, fetched_at, fetched_parts = merge_foreign(
+            base, srcs, stats, done=done, expected=expected)
         ids = {l["id"] for l in listings}
         listings.extend(l for l in foreign if l.get("id") not in ids)
     if not own_count:   # свои источники все пустые — чужое не переотправляем
@@ -1108,6 +1168,8 @@ def main():
     }
     if fetched_at:
         payload["fetched_at"] = fetched_at
+    if fetched_parts:
+        payload["fetched_parts"] = fetched_parts
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     tmp = out_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
