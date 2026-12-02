@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # ===========================================================================
-# Kwadrat PL — сборщик реальных объявлений из двух источников:
-#   • OLX.pl  — публичный JSON API (квартиры, комнаты, посуточно)
+# Kwadrat PL — сборщик реальных объявлений из трёх источников:
+#   • OLX.pl  — первая страница HTML-выдачи поиска (__PRERENDERED_STATE__;
+#               API закрыт 403 с ~09.2026): квартиры, комнаты, посуточно
 #   • Otodom  — парсинг встроенного __NEXT_DATA__ страницы выдачи (квартиры,
 #               комнаты; посуточного у Otodom нет)
 # Только stdlib. Запускается в GitHub Actions (fetcher-репо), POST-ит на
@@ -20,6 +21,7 @@
 #   sources = {"olx"|"otodom"|"morizon": {"ok": строк до дедупа, "errors": упавших запросов}}
 # Env: FETCH_CITIES=krakow,lodz — ограничить прогон городами (по умолчанию все)
 # ===========================================================================
+import gzip
 import json
 import os
 import re
@@ -157,7 +159,8 @@ def parse_parking(offer):
         return None
     keys = v.get("key")
     keys = keys if isinstance(keys, list) else [keys]
-    real = [k for k in keys if k and k != "brak"]
+    # "identyfikator" = пропуск в платную зону на улице, это не парковочное место
+    real = [k for k in keys if k and k not in ("brak", "identyfikator")]
     return bool(real) if keys else None
 
 
@@ -214,6 +217,10 @@ def normalize(offer, city_slug, rent_type):
     photo = None
     if photos and photos[0].get("link"):
         photo = photos[0]["link"].replace("{width}x{height}", "640x480")
+        # HTML-выдача отдаёт готовый размер (.../image;s=4000x2252) — ужимаем
+        photo = re.sub(r";s=\d+x\d+", "", photo)
+        if "/image" in photo and ";s=" not in photo:
+            photo += ";s=640x480"
     created = offer.get("created_time") or offer.get("last_refresh_time")
     ts = parse_ts(created) or int(time.time() * 1000)
     # авторы объявлений — посторонние люди: срезаем HTML и из заголовка тоже
@@ -255,6 +262,82 @@ def normalize(offer, city_slug, rent_type):
 
 
 # ── Otodom: парсинг __NEXT_DATA__ страницы выдачи ──────────────────────────
+# ── OLX: публичная HTML-выдача поиска ───────────────────────────────────────
+# API /api/v1/offers/ с ~09.2026 отвечает 403 всем. Страница поиска для людей
+# открыта (robots.txt разрешает /nieruchomosci/): берём ОДНУ первую страницу на
+# город и тип за прогон, честный UA, стоп на первом 403/429 (Blocked).
+# Без прокси и подмены отпечатков — если OLX закроет и HTML, источник молчит.
+OLX_HTML = "https://www.olx.pl/%s/%s/?search%%5Border%%5D=created_at%%3Adesc"
+OLX_HTML_PATH = {"long": "nieruchomosci/mieszkania/wynajem",
+                 "short": "nieruchomosci/noclegi",
+                 "room": "nieruchomosci/stancje-pokoje"}
+OLX_CAT_ID = {v: k for k, v in CATEGORIES.items()}
+
+
+def olx_state(html):
+    """window.__PRERENDERED_STATE__= "<JSON в строковом литерале>"; -> dict.
+    raw_decode снимает внешнюю строку (\\" и \u003C внутри), второй loads — объект."""
+    i = html.find("window.__PRERENDERED_STATE__")
+    j = html.find('"', i) if i >= 0 else -1
+    if j < 0:
+        raise ValueError("olx: __PRERENDERED_STATE__ not found")
+    inner, _ = json.JSONDecoder().raw_decode(html, j)
+    state = json.loads(inner) if isinstance(inner, str) else inner
+    if not isinstance(state, dict):
+        raise ValueError("olx: state is not an object")
+    return state
+
+
+def olx_ad_to_offer(ad):
+    """Карточка из state -> форма /api/v1/offers/, чтобы работал normalize()."""
+    if not isinstance(ad, dict) or not ad.get("id"):
+        return None
+    price = ad.get("price") or {}
+    reg = price.get("regularPrice") or {}
+    params = [{"key": "price", "value": {"value": reg.get("value"), "previous_value": None}}]
+    for p in ad.get("params") or []:
+        if isinstance(p, dict) and p.get("key") and p.get("key") != "price":
+            nv = p.get("normalizedValue")
+            params.append({"key": p["key"], "value": {"key": nv if nv is not None else p.get("value")}})
+    photos = [{"link": x} if isinstance(x, str) else {"link": (x or {}).get("link")}
+              for x in ad.get("photos") or []]
+    loc = ad.get("location") or {}
+    return {
+        "id": ad["id"],
+        "url": ad.get("url"),
+        "title": ad.get("title"),
+        "description": ad.get("description"),
+        "created_time": ad.get("createdTime") or ad.get("lastRefreshTime"),
+        "business": ad.get("isBusiness"),
+        "params": params,
+        "photos": [x for x in photos if x.get("link")],
+        "location": {"district": {"name": loc.get("districtName")}},
+        "map": ad.get("map") or {},
+        "user": ad.get("user") or {},
+    }
+
+
+def fetch_olx_html(city_slug, rent_type):
+    html = fetch_html(OLX_HTML % (OLX_HTML_PATH[rent_type], city_slug))
+    lst = (olx_state(html).get("listing") or {}).get("listing") or {}
+    if lst.get("categoryId") not in (None, OLX_CAT_ID[rent_type]):
+        raise ValueError("olx: categoryId %s != %s" % (lst.get("categoryId"), OLX_CAT_ID[rent_type]))
+    city_id = CITIES[city_slug]
+    out, seen = [], set()
+    for ad in lst.get("ads") or []:
+        # промо (isPromoted) — не свежие и повторяются тройками; чужой город не берём
+        if not isinstance(ad, dict) or ad.get("isPromoted") or ad.get("id") in seen:
+            continue
+        cid = (ad.get("location") or {}).get("cityId")
+        if cid is not None and cid != city_id:
+            continue
+        offer = olx_ad_to_offer(ad)
+        if offer:
+            seen.add(ad["id"])
+            out.append(offer)
+    return out
+
+
 OTODOM = "https://www.otodom.pl/pl/wyniki/wynajem/%s/%s?limit=36&by=LATEST&direction=DESC&viewType=listing"
 # слаг города приложения → путь локации Otodom (voivodeship/city/city/city)
 OTODOM_CITY = {
@@ -281,8 +364,16 @@ NEXT_RE = re.compile(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
 
 def fetch_html(url, retries=2):
     req = urllib.request.Request(url, headers={
-        "User-Agent": UA, "Accept": "text/html", "Accept-Language": "pl,en"})
-    return _urlopen(req, lambda r: r.read().decode("utf-8", "ignore"), retries)
+        "User-Agent": UA, "Accept": "text/html", "Accept-Language": "pl,en",
+        "Accept-Encoding": "gzip"})   # выдача OLX ~4.5 МБ, сжатая в разы меньше
+    return _urlopen(req, _read_text, retries)
+
+
+def _read_text(r):
+    raw = r.read()
+    if (r.headers.get("Content-Encoding") or "").lower() == "gzip":
+        raw = gzip.decompress(raw)
+    return raw.decode("utf-8", "ignore")
 
 
 def otodom_district(item):
@@ -720,14 +811,11 @@ def main():
 
     # ── OLX ──
     for city_slug in cities:
-        city_id = CITIES[city_slug]
-        for cat_id, rent_type in CATEGORIES.items():
+        for rent_type in CATEGORIES.values():
             if "olx" in blocked:
                 break
-            url = "%s?category_id=%d&city_id=%d&limit=%d&sort_by=created_at:desc" % (
-                API, cat_id, city_id, LIMIT[rent_type])
             try:
-                data = fetch(url)
+                data = {"data": fetch_olx_html(city_slug, rent_type)}
             except Blocked as e:
                 stop("olx", city_slug, rent_type, e)
                 break
@@ -746,7 +834,7 @@ def main():
                     got += 1
             stats["olx"]["ok"] += got
             print("olx %s %s: %d" % (city_slug, rent_type, got))
-            time.sleep(float(os.environ.get("OLX_PAUSE", "0.7")))
+            time.sleep(float(os.environ.get("OLX_PAUSE", "2")))   # страница большая — не частим
 
     # ── Otodom (квартиры и комнаты) ──
     for city_slug in cities:
